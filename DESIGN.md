@@ -97,3 +97,32 @@ Rate limiting (token bucket in a Lua script), queue wait-time metrics, a tiny-ta
 
 Redis runs with AOF enabled (`appendonly yes`, default `appendfsync everysec`) and its data directory on a Docker volume, so queued tasks survive a Redis restart. A hard crash can still lose up to about one second of writes, and a single Redis node is a single point of failure.
 **Durability.** Redis runs with AOF (ppendonly yes, fsync every second) on a named volume, so queued tasks survive a Redis restart. A hard crash can lose up to about one second of writes, and there is no replication, so a lost disk or host still loses the queue.
+
+## Related work and limitations
+
+Prioq is a small Redis-backed task queue built to study reliable delivery. It is compared here with two established systems, BullMQ and Sidekiq. The comparison is based on their public documentation, not on benchmarks run side by side.
+
+| Capability | Prioq | BullMQ | Sidekiq |
+|---|---|---|---|
+| Priorities | Yes | Yes | Queue-level weights |
+| Delayed tasks | Yes | Yes | Yes |
+| Retries with backoff | Yes | Yes | Yes |
+| Crash recovery | Visibility timeout + reaper | Stalled-job checks | Paid tier (super_fetch) |
+| Prometheus metrics | Yes | Yes | Via add-ons |
+| Rate limiting | No | Yes | Enterprise |
+| Job dependencies | No | Yes (flows) | Pro (batches) |
+| Recurring jobs | No | Yes | Enterprise |
+| Per-worker concurrency | No (one task per container) | Yes | Yes (threads) |
+| Real-time events / UI | No (REST + Grafana) | Events | Web UI |
+
+### Known limitations
+
+- **At-least-once delivery.** `ack()` writes the result first and then removes the task from PROCESSING, on purpose. A crash between the two means the reaper re-runs the task, so handlers should be idempotent.
+- **Priority starvation.** Priority is ordered before arrival time and there is no aging, so low-priority tasks can wait indefinitely under sustained high-priority load.
+- **Durability.** AOF protects against a Redis restart, not against loss of the host or disk. There is no replication.
+- **Evidence.** The 4.7x speedup compares Prioq with itself, using 2 s tasks on one machine. There is no head-to-head benchmark and no latency percentiles yet.
+- **Cancellation.** Only tasks that have not started can be cancelled.
+
+### Future work
+
+Rate limiting (a token bucket in one Lua script), queue-wait and execution latency metrics, a tiny-task benchmark, cron-style recurring tasks, task dependencies, blocking claims instead of polling, and Redis Sentinel for failover.
