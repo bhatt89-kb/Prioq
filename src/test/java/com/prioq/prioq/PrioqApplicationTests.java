@@ -1,4 +1,4 @@
-﻿package com.prioq.prioq;
+package com.prioq.prioq;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
