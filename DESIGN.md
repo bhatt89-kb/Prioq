@@ -22,7 +22,8 @@ A claim has two steps: take the best task off `ready`, and put it into `processi
 
 Redis runs a Lua script atomically, so each state transition is one indivisible step:
 
-- `CLAIM`: `ready` to `processing`
+- `CLAIM`: `ready` to `processing`, and marks the task `RUNNING` in the same step
+- `FAIL`: `processing` to `scheduled` (retry with backoff) or `dead`, counting the retry in the same step. If the task is no longer in `processing` (the reaper already took it), the late failure is ignored
 - `MOVE`: between queues, updating task fields
 - `PROMOTE`: due tasks from `scheduled` to `ready`
 - `REAP`: expired claims back to `ready` (or `dead`)
@@ -64,7 +65,7 @@ A failed task retries with exponential backoff plus jitter (`base * 2^(n-1)`, pl
 
 ## 8. Known limitations
 
-- **Some steps are not atomic.** `claim()` marks the task `RUNNING` in a separate call after the Lua claim, and `fail()` increments `retries` before the Lua move. A crash between the two calls can leave a status or counter slightly off. The task is never lost, because the queue moves are atomic, but a retry count can be wrong in that window.
+- **At-least-once delivery.** `ack()` writes the result first and then removes the task from `processing`. A crash between the two leaves the task claimed, so the reaper runs it again. A task is never lost, but it can run twice, so handlers should be idempotent.
 - **One Redis.** A single Redis instance is a single point of failure. Sentinel or Cluster would be the next step.
 - **Polling.** Workers poll every 500 ms when idle. Blocking operations or pub/sub would cut idle load and latency.
 - **Benchmark scope.** Measured on one laptop with 2 s tasks. It shows the claim path scales, not real production throughput.
@@ -85,8 +86,6 @@ Prioq is a small Redis-backed task queue built to study reliable delivery, not t
 
 ### Known limitations
 
-- `claim()` sets the RUNNING status in a separate call from the Lua claim script.
-- `fail()` increments the retry count before the Lua move to retry or dead queue.
 - Priority is ordered before arrival time, so a steady stream of high-priority tasks can starve low-priority ones. There is no aging.
 - The 4.7x speedup compares Prioq with itself on one machine using 2 s tasks. There is no head-to-head benchmark and no latency percentiles yet.
 - Failure testing covers a worker kill. Redis restarts and crashes between ack and status write are untested.

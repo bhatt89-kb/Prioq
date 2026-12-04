@@ -41,14 +41,39 @@ public class TaskBroker {
             """, Long.class);
 
     // Atomically move the best task from READY to PROCESSING with a deadline
+    // and mark it RUNNING, all in one step
+    // KEYS: ready, processing   ARGV: deadline_ms, now_ms
     private static final DefaultRedisScript<String> CLAIM = new DefaultRedisScript<>("""
             local ids = redis.call('ZRANGE', KEYS[1], 0, 0)
             if #ids == 0 then return nil end
             local id = ids[1]
             redis.call('ZREM', KEYS[1], id)
             redis.call('ZADD', KEYS[2], ARGV[1], id)
+            redis.call('HSET', 'task:' .. id, 'status', 'RUNNING', 'started_at', ARGV[2])
             return id
             """, String.class);
+
+    // fail(): retry with backoff or dead-letter, decided and applied in one step.
+    // Only acts if the task is still claimed (in PROCESSING); otherwise the reaper
+    // already took it and this late failure is ignored.
+    // KEYS: processing, scheduled, dead
+    // ARGV: id, now_ms, max_retries, base_delay_ms, jitter_ms, error
+    // returns 1 = retry scheduled, 2 = dead-lettered, 0 = ignored
+    private static final DefaultRedisScript<Long> FAIL = new DefaultRedisScript<>("""
+            if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return 0 end
+            local key = 'task:' .. ARGV[1]
+            local retries = redis.call('HINCRBY', key, 'retries', 1)
+            if retries < tonumber(ARGV[3]) then
+              local delay = tonumber(ARGV[4]) * 2 ^ (retries - 1) + tonumber(ARGV[5])
+              local run_at = string.format('%.0f', tonumber(ARGV[2]) + delay)
+              redis.call('ZADD', KEYS[2], run_at, ARGV[1])
+              redis.call('HSET', key, 'status', 'RETRYING', 'error', ARGV[6], 'next_run_at', run_at)
+              return 1
+            end
+            redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1])
+            redis.call('HSET', key, 'status', 'FAILED', 'error', ARGV[6], 'finished_at', ARGV[2])
+            return 2
+            """, Long.class);
 
     // Atomically move a task between queues and update its fields
     // KEYS: from, to, task hash   ARGV: score, id, field, value, ...
@@ -225,16 +250,12 @@ public class TaskBroker {
 
     // ---------- worker side ----------
 
-    /** Returns a task id, or null if nothing is waiting. */
+    /** Returns a task id, or null if nothing is waiting. Claim and RUNNING status are one atomic step. */
     public String claim() {
-        long deadline = System.currentTimeMillis() + visibilityTimeoutSec * 1000;
-        String id = redis.execute(CLAIM, List.of(READY, PROCESSING), String.valueOf(deadline));
-        if (id != null) {
-            redis.opsForHash().putAll(taskKey(id), Map.of(
-                    "status", "RUNNING",
-                    "started_at", String.valueOf(System.currentTimeMillis())));
-        }
-        return id;
+        long now = System.currentTimeMillis();
+        long deadline = now + visibilityTimeoutSec * 1000;
+        return redis.execute(CLAIM, List.of(READY, PROCESSING),
+                String.valueOf(deadline), String.valueOf(now));
     }
 
     /** Heartbeat: extends the visibility deadline. Returns false if the task is no longer claimed. */
@@ -263,23 +284,26 @@ public class TaskBroker {
         redis.expire(taskKey(id), Duration.ofSeconds(resultTtlSec));
     }
 
-    /** A normal failure: retry with exponential backoff, or dead-letter after max retries. */
-    public void fail(String id, String error) {
-        String err = error == null ? "unknown error" : error;
-        long retries = redis.opsForHash().increment(taskKey(id), "retries", 1);
-        long now = System.currentTimeMillis();
+    public enum FailOutcome { RETRY_SCHEDULED, DEAD_LETTERED, IGNORED }
 
-        if (retries < maxRetries) {
-            long delay = retryBaseDelayMs * (1L << (retries - 1))
-                    + ThreadLocalRandom.current().nextLong(retryBaseDelayMs / 2 + 1); // jitter
-            long runAt = now + delay;
-            move(PROCESSING, SCHEDULED, id, runAt,
-                    "status", "RETRYING",
-                    "error", err,
-                    "next_run_at", String.valueOf(runAt));
-        } else {
-            deadLetter(id, err);
+    /**
+     * A normal failure: retry with exponential backoff, or dead-letter after max retries.
+     * One atomic step. IGNORED means the task was no longer claimed (the reaper took it).
+     */
+    public FailOutcome fail(String id, String error) {
+        String err = error == null ? "unknown error" : error;
+        long jitter = ThreadLocalRandom.current().nextLong(retryBaseDelayMs / 2 + 1);
+        Long r = redis.execute(FAIL, List.of(PROCESSING, SCHEDULED, DEAD),
+                id,
+                String.valueOf(System.currentTimeMillis()),
+                String.valueOf(maxRetries),
+                String.valueOf(retryBaseDelayMs),
+                String.valueOf(jitter),
+                err);
+        if (r == null || r == 0) {
+            return FailOutcome.IGNORED;
         }
+        return r == 1 ? FailOutcome.RETRY_SCHEDULED : FailOutcome.DEAD_LETTERED;
     }
 
     /** Failure that retrying cannot fix: straight to the dead-letter queue. */
