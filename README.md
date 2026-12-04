@@ -17,24 +17,27 @@ Prioq gives at-least-once delivery: a task is never lost if a worker crashes mid
 - **Idempotency keys**, so a retried request never creates a duplicate task
 - **Cancel** tasks that have not started
 - **Graceful shutdown**: a worker finishes its current task before exiting
+- **Metrics** through Spring Boot Actuator and Micrometer
 
 ## Architecture
-        POST /tasks
-Client ---------------> API (Spring Boot)
-|
-v
-+------------------------+
-| Redis |
-| queue:scheduled (zset)|--- Scheduler promotes due tasks
-| queue:ready (zset)|
-| queue:processing(zset)|--- Reaper requeues expired claims
-| queue:dead (zset)|
-| task:<id> (hash)|
-+------------------------+
-^ ^ ^
-| | |
-Worker 1 Worker 2 Worker N (atomic Lua claim)
 
+```text
+            POST /tasks
+  Client ---------------> API (Spring Boot)
+                              |
+                              v
+                 +-------------------------+
+                 |          Redis          |
+                 |  queue:scheduled (zset) |--- Scheduler promotes due tasks
+                 |  queue:ready     (zset) |
+                 |  queue:processing(zset) |--- Reaper requeues expired claims
+                 |  queue:dead      (zset) |
+                 |  task:<id>       (hash) |
+                 +-------------------------+
+                     ^        ^        ^
+                     |        |        |
+                 Worker 1  Worker 2  Worker N   (atomic Lua claim)
+```
 
 Score in `queue:ready` is `priority * 10^13 + enqueue_time_ms`, which gives priority order and FIFO within a priority.
 A claimed task moves to `queue:processing` with a deadline. If the worker never acknowledges it, the reaper moves it back.
@@ -85,13 +88,20 @@ Killing a worker mid-task (`docker kill prioq-worker-2`) leaves the task in `que
 After the 15 s visibility timeout the reaper requeues it and another worker finishes it
 (`retries: 1`, `status: COMPLETED`).
 
+## Metrics
+
+Actuator exposes Micrometer metrics at `/actuator/metrics`:
+
+- `prioq.queue.size` (tag `queue`: ready, scheduled, processing, dead)
+- `prioq.tasks.completed`, `prioq.tasks.failed`, `prioq.tasks.dead_lettered` (per worker)
+
 ## Tests
 
 ```bash
 ./mvnw test
 ```
 
-Integration tests run against a real Redis through Testcontainers (Docker must be running). They cover priority order, idempotency, cancel, retry and dead-letter, replay, and crash recovery.
+Integration tests run against a real Redis through Testcontainers (Docker must be running). They cover priority order, idempotency, cancel, retry and dead-letter, replay, and crash recovery. CI runs them on every push.
 
 ## Known limits
 
@@ -100,11 +110,4 @@ Integration tests run against a real Redis through Testcontainers (Docker must b
 
 ## Tech stack
 
-Java 25, Spring Boot 4, Spring Data Redis (Lettuce), Redis 7, Maven, Docker Compose, JUnit 5, Testcontainers.
-
-## Metrics
-
-Actuator exposes Micrometer metrics at `/actuator/metrics`:
-
-- `prioq.queue.size` (tag `queue`: ready, scheduled, processing, dead)
-- `prioq.tasks.completed`, `prioq.tasks.failed`, `prioq.tasks.dead_lettered` (per worker)
+Java 25, Spring Boot 4, Spring Data Redis (Lettuce), Redis 7, Maven, Docker Compose, JUnit 5, Testcontainers, GitHub Actions.
