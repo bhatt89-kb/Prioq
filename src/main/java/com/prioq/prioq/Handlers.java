@@ -52,4 +52,14 @@ public final class Handlers {
             return "Slow task finished";
         }
     }
+
+    /** Runs 40 seconds, longer than the 15 s visibility timeout. Used to test worker heartbeats. */
+    @Component
+    public static class LongTask implements TaskHandler {
+        public String name() { return "long_task"; }
+        public String execute(Map<String, String> payload) throws Exception {
+            Thread.sleep(40_000);
+            return "Long task finished";
+        }
+    }
 }

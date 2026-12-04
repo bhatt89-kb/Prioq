@@ -17,6 +17,7 @@ Prioq gives at-least-once delivery: a task is never lost if a worker crashes mid
 - **Idempotency keys**, so a retried request never creates a duplicate task
 - **Cancel** tasks that have not started
 - **Graceful shutdown**: a worker finishes its current task before exiting
+- **Worker heartbeats**: long tasks keep their claim while the worker is alive
 - **Metrics** through Spring Boot Actuator and Micrometer
 
 ## Architecture
@@ -105,9 +106,11 @@ Integration tests run against a real Redis through Testcontainers (Docker must b
 
 ## Known limits
 
-- A task that legitimately runs longer than the visibility timeout (15 s) will be run again. Worker heartbeats that extend the deadline would fix this.
 - Delivery is at-least-once, so task handlers should be idempotent.
 
 ## Tech stack
 
 Java 25, Spring Boot 4, Spring Data Redis (Lettuce), Redis 7, Maven, Docker Compose, JUnit 5, Testcontainers, GitHub Actions.
+## Worker heartbeats
+
+A worker extends its claim every 5 s while a task runs (visibility timeout: 15 s). A 40 s `long_task` completes with `retries: 0`, while a crashed worker stops sending heartbeats and the reaper still requeues its task.

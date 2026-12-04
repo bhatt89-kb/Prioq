@@ -121,6 +121,16 @@ public class TaskBroker {
             return 1
             """, Long.class);
 
+    // Heartbeat: push the deadline forward, but only if the task is still claimed (in PROCESSING)
+    // KEYS: processing   ARGV: id, new_deadline_ms     returns 1 if extended
+    private static final DefaultRedisScript<Long> EXTEND = new DefaultRedisScript<>("""
+            if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+              redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
+              return 1
+            end
+            return 0
+            """, Long.class);
+
     private final StringRedisTemplate redis;
     private final long visibilityTimeoutSec;
     private final long resultTtlSec;
@@ -225,6 +235,13 @@ public class TaskBroker {
                     "started_at", String.valueOf(System.currentTimeMillis())));
         }
         return id;
+    }
+
+    /** Heartbeat: extends the visibility deadline. Returns false if the task is no longer claimed. */
+    public boolean extend(String id) {
+        long deadline = System.currentTimeMillis() + visibilityTimeoutSec * 1000;
+        Long r = redis.execute(EXTEND, List.of(PROCESSING), id, String.valueOf(deadline));
+        return r != null && r == 1;
     }
 
     /** Empty map means the task does not exist. */

@@ -116,4 +116,19 @@ class TaskBrokerTest {
         assertEquals("1", task.get("retries"));
         assertEquals(id, broker.claim());   // another worker can take it
     }
+
+    @Test
+    void heartbeatKeepsLongTaskFromBeingReaped() throws Exception {
+        String id = broker.enqueue("long_task", Priority.NORMAL);
+        assertEquals(id, broker.claim());   // 1 s visibility timeout in tests
+
+        for (int i = 0; i < 4; i++) {       // 2 s in total, longer than the timeout
+            Thread.sleep(500);
+            assertTrue(broker.extend(id));  // heartbeat pushes the deadline forward
+        }
+        broker.reapExpired();
+
+        assertEquals("RUNNING", broker.getTask(id).get("status"));
+        assertEquals("0", broker.getTask(id).get("retries"));
+    }
 }
