@@ -18,13 +18,15 @@ public class Worker {
 
     private final TaskBroker broker;
     private final TaskRegistry registry;
+    private final Metrics metrics;
 
     private volatile boolean running = false;
     private Thread thread;
 
-    public Worker(TaskBroker broker, TaskRegistry registry) {
+    public Worker(TaskBroker broker, TaskRegistry registry, Metrics metrics) {
         this.broker = broker;
         this.registry = registry;
+        this.metrics = metrics;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -63,12 +65,15 @@ public class Worker {
             try {
                 String result = registry.run(data.get("task"), TaskBroker.payloadOf(data));
                 broker.ack(id, result);
+                metrics.completed.increment();
                 log.info("Completed {} -> {}", id, result);
             } catch (PermanentFailureException e) {
                 broker.deadLetter(id, e.getMessage());
+                metrics.deadLettered.increment();
                 log.warn("Dead-lettered {} (no retry): {}", id, e.getMessage());
             } catch (Exception e) {
                 broker.fail(id, e.getMessage());
+                metrics.failed.increment();
                 log.warn("Failed {} (retry or dead-letter): {}", id, e.getMessage());
             }
         }
