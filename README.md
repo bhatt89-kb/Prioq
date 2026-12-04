@@ -1,0 +1,101 @@
+﻿# Prioq
+
+A reliable, priority-based distributed task queue built with **Java 25, Spring Boot 4, Redis and Docker**.
+
+Prioq gives at-least-once delivery: a task is never lost if a worker crashes mid-run.
+
+## Features
+
+- **Priorities** (high, normal, low) with FIFO ordering inside each priority
+- **Atomic claim** with a Redis Lua script, so many workers share one queue with no duplicate runs
+- **Scheduled tasks** with a delay
+- **Retries with exponential backoff and jitter**
+- **Dead-letter queue** with an API to list and replay failed tasks
+- **Crash recovery**: a reaper requeues tasks whose worker died (visibility timeout)
+- **Idempotency keys**, so a retried request never creates a duplicate task
+- **Cancel** tasks that have not started
+- **Graceful shutdown**: a worker finishes its current task before exiting
+
+## Architecture
+        POST /tasks
+Client ---------------> API (Spring Boot)
+|
+v
++------------------------+
+| Redis |
+| queue:scheduled (zset)|--- Scheduler promotes due tasks
+| queue:ready (zset)|
+| queue:processing(zset)|--- Reaper requeues expired claims
+| queue:dead (zset)|
+| task:<id> (hash)|
++------------------------+
+^ ^ ^
+| | |
+Worker 1 Worker 2 Worker N (atomic Lua claim)
+
+
+Score in `queue:ready` is `priority * 10^13 + enqueue_time_ms`, which gives priority order and FIFO within a priority.
+A claimed task moves to `queue:processing` with a deadline. If the worker never acknowledges it, the reaper moves it back.
+
+## Run it
+
+Requires Docker.
+
+```bash
+docker compose up --build --scale worker=3
+```
+
+This starts Redis, one API container (port 8080) and three workers.
+
+## API
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/tasks` | Create a task (`name`, `priority`, `delaySeconds`, `payload`). Optional `Idempotency-Key` header |
+| GET | `/tasks/{id}` | Task status (404 if unknown) |
+| DELETE | `/tasks/{id}` | Cancel a task that has not started (409 if it has) |
+| GET | `/dead` | List dead-lettered tasks |
+| POST | `/dead/{id}/replay` | Move a dead task back to the queue with a fresh retry budget |
+| GET | `/stats` | Queue sizes |
+
+Example:
+
+```powershell
+Invoke-RestMethod -Method Post http://localhost:8080/tasks -ContentType "application/json" `
+  -Body '{"name":"send_email","priority":"high","delaySeconds":5}'
+```
+
+## Benchmark
+
+30 `send_email` tasks (2 s each), Docker Compose on one laptop, one Redis.
+
+| Workers | Total time | Tasks/sec | Speedup |
+|---------|-----------|-----------|---------|
+| 1       | 60.8 s    | 0.49      | 1.0x    |
+| 3       | 21.2 s    | 1.42      | 2.9x    |
+| 5       | 12.9 s    | 2.32      | 4.7x    |
+
+Scaling is close to linear, within about 8% of ideal.
+
+## Crash recovery
+
+Killing a worker mid-task (`docker kill prioq-worker-2`) leaves the task in `queue:processing`.
+After the 15 s visibility timeout the reaper requeues it and another worker finishes it
+(`retries: 1`, `status: COMPLETED`).
+
+## Tests
+
+```bash
+./mvnw test
+```
+
+Integration tests run against a real Redis through Testcontainers (Docker must be running). They cover priority order, idempotency, cancel, retry and dead-letter, replay, and crash recovery.
+
+## Known limits
+
+- A task that legitimately runs longer than the visibility timeout (15 s) will be run again. Worker heartbeats that extend the deadline would fix this.
+- Delivery is at-least-once, so task handlers should be idempotent.
+
+## Tech stack
+
+Java 25, Spring Boot 4, Spring Data Redis (Lettuce), Redis 7, Maven, Docker Compose, JUnit 5, Testcontainers.
