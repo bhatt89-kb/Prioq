@@ -1,4 +1,6 @@
-﻿# Prioq
+# Prioq
+
+![CI](https://github.com/bhatt89-kb/Prioq/actions/workflows/ci.yml/badge.svg)
 
 A reliable, priority-based distributed task queue built with **Java 25, Spring Boot 4, Redis and Docker**.
 
