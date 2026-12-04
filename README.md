@@ -101,3 +101,10 @@ Integration tests run against a real Redis through Testcontainers (Docker must b
 ## Tech stack
 
 Java 25, Spring Boot 4, Spring Data Redis (Lettuce), Redis 7, Maven, Docker Compose, JUnit 5, Testcontainers.
+
+## Metrics
+
+Actuator exposes Micrometer metrics at `/actuator/metrics`:
+
+- `prioq.queue.size` (tag `queue`: ready, scheduled, processing, dead)
+- `prioq.tasks.completed`, `prioq.tasks.failed`, `prioq.tasks.dead_lettered` (per worker)
