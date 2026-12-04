@@ -112,6 +112,12 @@ Integration tests run against a real Redis through Testcontainers (Docker must b
 
 - Delivery is at-least-once, so task handlers should be idempotent.
 
+## Monitoring
+
+`docker compose up --build -d --scale worker=3` also starts Prometheus (http://localhost:9090) and Grafana (http://localhost:3000, no login needed). Prometheus scrapes the API and every worker replica through DNS discovery, so scaling workers needs no config change. The provisioned **Prioq** dashboard shows queue depth, task rates and per-worker throughput.
+
+![Prioq dashboard](docs/dashboard.png)
+
 ## Tech stack
 
 Java 25, Spring Boot 4, Spring Data Redis (Lettuce), Redis 7, Maven, Docker Compose, JUnit 5, Testcontainers, GitHub Actions.
