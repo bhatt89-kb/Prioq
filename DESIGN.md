@@ -68,3 +68,32 @@ A failed task retries with exponential backoff plus jitter (`base * 2^(n-1)`, pl
 - **One Redis.** A single Redis instance is a single point of failure. Sentinel or Cluster would be the next step.
 - **Polling.** Workers poll every 500 ms when idle. Blocking operations or pub/sub would cut idle load and latency.
 - **Benchmark scope.** Measured on one laptop with 2 s tasks. It shows the claim path scales, not real production throughput.
+## Related work and limitations
+
+Prioq is a small Redis-backed task queue built to study reliable delivery, not to replace a mature system. The closest established systems are BullMQ and Sidekiq. I did not compare against Celery.
+
+| Capability | Prioq | BullMQ | Sidekiq |
+|---|---|---|---|
+| Priorities, delayed jobs, retries with backoff | Yes | Yes | Yes |
+| Recovery of jobs from crashed workers | Yes (visibility timeout + reaper) | Yes (stalled-job checks) | Pro tier (super_fetch) |
+| Prometheus metrics | Yes (Micrometer + Grafana) | Yes | Not checked |
+| Rate limiting | No | Yes | Enterprise tier |
+| Parent/child job dependencies | No | Yes (flows) | Pro tier (batches) |
+| Recurring (cron) jobs | No | Yes | Enterprise tier |
+| Concurrency inside one worker | No (one task per container) | Yes | Yes (threads) |
+| Built-in UI and real-time events | No (REST API + Grafana) | Events | Web UI |
+
+### Known limitations
+
+- `claim()` sets the RUNNING status in a separate call from the Lua claim script.
+- `fail()` increments the retry count before the Lua move to retry or dead queue.
+- Priority is ordered before arrival time, so a steady stream of high-priority tasks can starve low-priority ones. There is no aging.
+- The 4.7x speedup compares Prioq with itself on one machine using 2 s tasks. There is no head-to-head benchmark and no latency percentiles yet.
+- Failure testing covers a worker kill. Redis restarts and crashes between ack and status write are untested.
+
+### Future work
+
+Rate limiting (token bucket in a Lua script), queue wait-time metrics, a tiny-task throughput benchmark, and aging for low-priority tasks.
+### Durability
+
+Redis runs with AOF enabled (`appendonly yes`, default `appendfsync everysec`) and its data directory on a Docker volume, so queued tasks survive a Redis restart. A hard crash can still lose up to about one second of writes, and a single Redis node is a single point of failure.
