@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -22,4 +22,4 @@ jobs:
         run: chmod +x mvnw
 
       - name: Run tests
-        run: ./mvnw -B test
+        run: mvn -B test
