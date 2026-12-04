@@ -115,3 +115,6 @@ Integration tests run against a real Redis through Testcontainers (Docker must b
 ## Tech stack
 
 Java 25, Spring Boot 4, Spring Data Redis (Lettuce), Redis 7, Maven, Docker Compose, JUnit 5, Testcontainers, GitHub Actions.
+
+See [DESIGN.md](DESIGN.md) for the design decisions.
+
