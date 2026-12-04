@@ -1,0 +1,349 @@
+package com.prioq.prioq;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.stereotype.Service;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+
+@Service
+public class TaskBroker {
+
+    // Redis keys
+    public static final String READY = "queue:ready";           // tasks waiting for a worker
+    public static final String SCHEDULED = "queue:scheduled";   // delayed tasks + retries, score = run time (ms)
+    public static final String PROCESSING = "queue:processing"; // claimed tasks, score = deadline (ms)
+    public static final String DEAD = "queue:dead";             // dead-letter queue: permanently failed
+
+    // Payload entries are stored in the task hash with this prefix
+    private static final String PAYLOAD_PREFIX = "p:";
+
+    // score = priority * SPAN + enqueue time in ms  ->  FIFO inside each priority
+    private static final long PRIORITY_SPAN = 10_000_000_000_000L;
+
+    /** Result of submit(): the task id, and whether a new task was created. */
+    public record Submission(String id, boolean created) {}
+
+    // Create the task hash and add it to a queue (ARGV: score, id, field, value, ...)
+    private static final DefaultRedisScript<Long> ENQUEUE = new DefaultRedisScript<>("""
+            redis.call('HSET', KEYS[1], unpack(ARGV, 3))
+            redis.call('ZADD', KEYS[2], ARGV[1], ARGV[2])
+            return 1
+            """, Long.class);
+
+    // Atomically move the best task from READY to PROCESSING with a deadline
+    private static final DefaultRedisScript<String> CLAIM = new DefaultRedisScript<>("""
+            local ids = redis.call('ZRANGE', KEYS[1], 0, 0)
+            if #ids == 0 then return nil end
+            local id = ids[1]
+            redis.call('ZREM', KEYS[1], id)
+            redis.call('ZADD', KEYS[2], ARGV[1], id)
+            return id
+            """, String.class);
+
+    // Atomically move a task between queues and update its fields
+    // KEYS: from, to, task hash   ARGV: score, id, field, value, ...
+    private static final DefaultRedisScript<Long> MOVE = new DefaultRedisScript<>("""
+            redis.call('ZREM', KEYS[1], ARGV[2])
+            redis.call('ZADD', KEYS[2], ARGV[1], ARGV[2])
+            redis.call('HSET', KEYS[3], unpack(ARGV, 3))
+            return 1
+            """, Long.class);
+
+    // Scheduler: move due tasks from SCHEDULED to READY (keeping their priority)
+    // KEYS: scheduled, ready   ARGV: now_ms, span
+    private static final DefaultRedisScript<Long> PROMOTE = new DefaultRedisScript<>("""
+            local due = redis.call('ZRANGEBYSCORE', KEYS[1], 0, ARGV[1], 'LIMIT', 0, 100)
+            for _, id in ipairs(due) do
+              local key = 'task:' .. id
+              redis.call('ZREM', KEYS[1], id)
+              local p = redis.call('HGET', key, 'priority')
+              local base = 2
+              if p == 'high' then base = 1 elseif p == 'low' then base = 3 end
+              local score = string.format('%.0f', base * tonumber(ARGV[2]) + tonumber(ARGV[1]))
+              redis.call('ZADD', KEYS[2], score, id)
+              redis.call('HSET', key, 'status', 'PENDING')
+            end
+            return #due
+            """, Long.class);
+
+    // Reaper: recover tasks whose worker never finished them (deadline passed)
+    // KEYS: processing, ready, dead   ARGV: now_ms, max_retries, span
+    private static final DefaultRedisScript<Long> REAP = new DefaultRedisScript<>("""
+            local expired = redis.call('ZRANGEBYSCORE', KEYS[1], 0, ARGV[1], 'LIMIT', 0, 100)
+            for _, id in ipairs(expired) do
+              local key = 'task:' .. id
+              redis.call('ZREM', KEYS[1], id)
+              local retries = redis.call('HINCRBY', key, 'retries', 1)
+              if retries >= tonumber(ARGV[2]) then
+                redis.call('ZADD', KEYS[3], ARGV[1], id)
+                redis.call('HSET', key, 'status', 'FAILED', 'error', 'worker crashed or timed out')
+              else
+                local p = redis.call('HGET', key, 'priority')
+                local base = 2
+                if p == 'high' then base = 1 elseif p == 'low' then base = 3 end
+                local score = string.format('%.0f', base * tonumber(ARGV[3]) + tonumber(ARGV[1]))
+                redis.call('ZADD', KEYS[2], score, id)
+                redis.call('HSET', key, 'status', 'PENDING', 'error', 'worker crashed or timed out, requeued')
+              end
+            end
+            return #expired
+            """, Long.class);
+
+    // Cancel a task that has not started yet (waiting in READY or SCHEDULED)
+    // KEYS: ready, scheduled, task hash   ARGV: id, now_ms     returns 1 if cancelled
+    private static final DefaultRedisScript<Long> CANCEL = new DefaultRedisScript<>("""
+            local r = redis.call('ZREM', KEYS[1], ARGV[1])
+            if r == 0 then r = redis.call('ZREM', KEYS[2], ARGV[1]) end
+            if r == 1 then
+              redis.call('HSET', KEYS[3], 'status', 'CANCELLED', 'finished_at', ARGV[2])
+            end
+            return r
+            """, Long.class);
+
+    // Move a dead-lettered task back to READY with a fresh retry budget
+    // KEYS: dead, ready, task hash   ARGV: id, score     returns 1 if replayed
+    private static final DefaultRedisScript<Long> REPLAY = new DefaultRedisScript<>("""
+            local r = redis.call('ZREM', KEYS[1], ARGV[1])
+            if r == 0 then return 0 end
+            redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+            redis.call('HSET', KEYS[3], 'status', 'PENDING', 'retries', '0')
+            redis.call('HDEL', KEYS[3], 'error', 'finished_at', 'next_run_at')
+            return 1
+            """, Long.class);
+
+    private final StringRedisTemplate redis;
+    private final long visibilityTimeoutSec;
+    private final long resultTtlSec;
+    private final int maxRetries;
+    private final long retryBaseDelayMs;
+
+    public TaskBroker(StringRedisTemplate redis,
+                      @Value("${prioq.visibility-timeout-seconds:15}") long visibilityTimeoutSec,
+                      @Value("${prioq.result-ttl-seconds:86400}") long resultTtlSec,
+                      @Value("${prioq.max-retries:3}") int maxRetries,
+                      @Value("${prioq.retry.base-delay-ms:2000}") long retryBaseDelayMs) {
+        this.redis = redis;
+        this.visibilityTimeoutSec = visibilityTimeoutSec;
+        this.resultTtlSec = resultTtlSec;
+        this.maxRetries = maxRetries;
+        this.retryBaseDelayMs = retryBaseDelayMs;
+    }
+
+    public static String taskKey(String id) {
+        return "task:" + id;
+    }
+
+    /** Pulls the payload entries (stored as "p:<key>") out of a task hash. */
+    public static Map<String, String> payloadOf(Map<String, String> task) {
+        Map<String, String> payload = new LinkedHashMap<>();
+        task.forEach((k, v) -> {
+            if (k.startsWith(PAYLOAD_PREFIX)) {
+                payload.put(k.substring(PAYLOAD_PREFIX.length()), v);
+            }
+        });
+        return payload;
+    }
+
+    // ---------- creating tasks ----------
+
+    /**
+     * Creates a task. With delaySeconds > 0 it waits in SCHEDULED, otherwise it is ready at once.
+     * If idempotencyKey was already used in the last 24h, no new task is created and the
+     * original task id is returned (created = false).
+     */
+    public Submission submit(String name, Priority priority, long delaySeconds,
+                             Map<String, String> payload, String idempotencyKey) {
+        String id = UUID.randomUUID().toString();
+
+        if (idempotencyKey != null && !idempotencyKey.isBlank()) {
+            String idemKey = "idem:" + idempotencyKey;
+            Boolean first = redis.opsForValue().setIfAbsent(idemKey, id, Duration.ofHours(24));
+            if (!Boolean.TRUE.equals(first)) {
+                String existing = redis.opsForValue().get(idemKey);
+                if (existing != null) {
+                    return new Submission(existing, false);
+                }
+            }
+        }
+
+        long now = System.currentTimeMillis();
+        if (delaySeconds > 0) {
+            create(id, name, priority, SCHEDULED, now + delaySeconds * 1000, "SCHEDULED", payload);
+        } else {
+            create(id, name, priority, READY, priority.base * PRIORITY_SPAN + now, "PENDING", payload);
+        }
+        return new Submission(id, true);
+    }
+
+    /** Task is ready to run immediately. */
+    public String enqueue(String name, Priority priority) {
+        return submit(name, priority, 0, null, null).id();
+    }
+
+    /** Task becomes ready after delaySeconds (the Scheduler moves it to READY). */
+    public String schedule(String name, Priority priority, long delaySeconds) {
+        return submit(name, priority, delaySeconds, null, null).id();
+    }
+
+    private void create(String id, String name, Priority priority, String queue, long score,
+                        String status, Map<String, String> payload) {
+        List<Object> args = new ArrayList<>(List.of(
+                String.valueOf(score), id,
+                "task", name,
+                "priority", priority.label(),
+                "status", status,
+                "retries", "0",
+                "created_at", String.valueOf(System.currentTimeMillis())));
+        if (payload != null) {
+            payload.forEach((k, v) -> {
+                args.add(PAYLOAD_PREFIX + k);
+                args.add(v == null ? "" : v);
+            });
+        }
+        redis.execute(ENQUEUE, List.of(taskKey(id), queue), args.toArray());
+    }
+
+    // ---------- worker side ----------
+
+    /** Returns a task id, or null if nothing is waiting. */
+    public String claim() {
+        long deadline = System.currentTimeMillis() + visibilityTimeoutSec * 1000;
+        String id = redis.execute(CLAIM, List.of(READY, PROCESSING), String.valueOf(deadline));
+        if (id != null) {
+            redis.opsForHash().putAll(taskKey(id), Map.of(
+                    "status", "RUNNING",
+                    "started_at", String.valueOf(System.currentTimeMillis())));
+        }
+        return id;
+    }
+
+    /** Empty map means the task does not exist. */
+    public Map<String, String> getTask(String id) {
+        Map<Object, Object> raw = redis.opsForHash().entries(taskKey(id));
+        Map<String, String> out = new HashMap<>();
+        raw.forEach((k, v) -> out.put(k.toString(), v.toString()));
+        return out;
+    }
+
+    public void ack(String id, String result) {
+        // Update the task first, then leave PROCESSING. If we crash in between, the task
+        // is still in PROCESSING and the reaper can recover it (at-least-once delivery).
+        redis.opsForHash().putAll(taskKey(id), Map.of(
+                "status", "COMPLETED",
+                "result", result,
+                "finished_at", String.valueOf(System.currentTimeMillis())));
+        redis.opsForZSet().remove(PROCESSING, id);
+        redis.expire(taskKey(id), Duration.ofSeconds(resultTtlSec));
+    }
+
+    /** A normal failure: retry with exponential backoff, or dead-letter after max retries. */
+    public void fail(String id, String error) {
+        String err = error == null ? "unknown error" : error;
+        long retries = redis.opsForHash().increment(taskKey(id), "retries", 1);
+        long now = System.currentTimeMillis();
+
+        if (retries < maxRetries) {
+            long delay = retryBaseDelayMs * (1L << (retries - 1))
+                    + ThreadLocalRandom.current().nextLong(retryBaseDelayMs / 2 + 1); // jitter
+            long runAt = now + delay;
+            move(PROCESSING, SCHEDULED, id, runAt,
+                    "status", "RETRYING",
+                    "error", err,
+                    "next_run_at", String.valueOf(runAt));
+        } else {
+            deadLetter(id, err);
+        }
+    }
+
+    /** Failure that retrying cannot fix: straight to the dead-letter queue. */
+    public void deadLetter(String id, String error) {
+        long now = System.currentTimeMillis();
+        move(PROCESSING, DEAD, id, now,
+                "status", "FAILED",
+                "error", error == null ? "unknown error" : error,
+                "finished_at", String.valueOf(now));
+    }
+
+    private void move(String from, String to, String id, long score, String... fieldsAndValues) {
+        Object[] args = new Object[2 + fieldsAndValues.length];
+        args[0] = String.valueOf(score);
+        args[1] = id;
+        System.arraycopy(fieldsAndValues, 0, args, 2, fieldsAndValues.length);
+        redis.execute(MOVE, List.of(from, to, taskKey(id)), args);
+    }
+
+    // ---------- management ----------
+
+    /** Cancels a task that is still waiting. Returns false if it already started or finished. */
+    public boolean cancel(String id) {
+        Long r = redis.execute(CANCEL, List.of(READY, SCHEDULED, taskKey(id)),
+                id, String.valueOf(System.currentTimeMillis()));
+        boolean cancelled = r != null && r == 1;
+        if (cancelled) {
+            redis.expire(taskKey(id), Duration.ofSeconds(resultTtlSec));
+        }
+        return cancelled;
+    }
+
+    /** Moves a dead-lettered task back to READY. Returns false if it is not in the dead-letter queue. */
+    public boolean replay(String id) {
+        Map<String, String> task = getTask(id);
+        if (task.isEmpty()) {
+            return false;
+        }
+        Priority priority = Priority.from(task.getOrDefault("priority", "normal"));
+        long score = priority.base * PRIORITY_SPAN + System.currentTimeMillis();
+        Long r = redis.execute(REPLAY, List.of(DEAD, READY, taskKey(id)), id, String.valueOf(score));
+        return r != null && r == 1;
+    }
+
+    /** Newest dead-lettered task ids first. */
+    public List<String> deadIds(int limit) {
+        Set<String> ids = redis.opsForZSet().reverseRange(DEAD, 0, limit - 1);
+        return ids == null ? List.of() : new ArrayList<>(ids);
+    }
+
+    // ---------- background jobs ----------
+
+    /** Called by the Scheduler. Returns how many tasks became ready. */
+    public long promoteDue() {
+        Long n = redis.execute(PROMOTE, List.of(SCHEDULED, READY),
+                String.valueOf(System.currentTimeMillis()), String.valueOf(PRIORITY_SPAN));
+        return n == null ? 0 : n;
+    }
+
+    /** Called by the Reaper. Returns how many expired tasks were recovered. */
+    public long reapExpired() {
+        Long n = redis.execute(REAP, List.of(PROCESSING, READY, DEAD),
+                String.valueOf(System.currentTimeMillis()),
+                String.valueOf(maxRetries),
+                String.valueOf(PRIORITY_SPAN));
+        return n == null ? 0 : n;
+    }
+
+    // ---------- monitoring ----------
+
+    public Map<String, Long> stats() {
+        Map<String, Long> m = new LinkedHashMap<>();
+        m.put("ready", size(READY));
+        m.put("scheduled", size(SCHEDULED));
+        m.put("processing", size(PROCESSING));
+        m.put("dead", size(DEAD));
+        return m;
+    }
+
+    private long size(String key) {
+        Long n = redis.opsForZSet().zCard(key);
+        return n == null ? 0 : n;
+    }
+}
