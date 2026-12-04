@@ -89,6 +89,10 @@ Killing a worker mid-task (`docker kill prioq-worker-2`) leaves the task in `que
 After the 15 s visibility timeout the reaper requeues it and another worker finishes it
 (`retries: 1`, `status: COMPLETED`).
 
+## Worker heartbeats
+
+A worker extends its claim every 5 s while a task runs (visibility timeout: 15 s). A 40 s `long_task` completes with `retries: 0`, while a crashed worker stops sending heartbeats and the reaper still requeues its task.
+
 ## Metrics
 
 Actuator exposes Micrometer metrics at `/actuator/metrics`:
@@ -111,6 +115,3 @@ Integration tests run against a real Redis through Testcontainers (Docker must b
 ## Tech stack
 
 Java 25, Spring Boot 4, Spring Data Redis (Lettuce), Redis 7, Maven, Docker Compose, JUnit 5, Testcontainers, GitHub Actions.
-## Worker heartbeats
-
-A worker extends its claim every 5 s while a task runs (visibility timeout: 15 s). A 40 s `long_task` completes with `retries: 0`, while a crashed worker stops sending heartbeats and the reaper still requeues its task.
