@@ -58,6 +58,14 @@ public class Worker {
         heartbeats.shutdownNow();
     }
 
+    private static long number(String s) {
+        try {
+            return s == null ? 0 : Long.parseLong(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     private void loop() {
         log.info("Worker started");
         while (running) {
@@ -76,6 +84,13 @@ public class Worker {
             log.info("Running {} ({}) attempt {} id={}", data.get("task"), data.get("priority"),
                     Integer.parseInt(data.getOrDefault("retries", "0")) + 1, id);
 
+            // Queue wait: from the moment the task became ready until this claim
+            long startedAt = number(data.get("started_at"));
+            long readyAt = number(data.get("ready_at"));
+            if (startedAt > 0 && readyAt > 0) {
+                metrics.queueWait.record(Math.max(0, startedAt - readyAt), TimeUnit.MILLISECONDS);
+            }
+
             ScheduledFuture<?> beat = heartbeats.scheduleAtFixedRate(() -> {
                 try {
                     broker.extend(id);
@@ -84,6 +99,7 @@ public class Worker {
                 }
             }, 5, 5, TimeUnit.SECONDS);
 
+            long t0 = System.nanoTime();
             try {
                 String result = registry.run(data.get("task"), TaskBroker.payloadOf(data));
                 broker.ack(id, result);
@@ -94,10 +110,14 @@ public class Worker {
                 metrics.deadLettered.increment();
                 log.warn("Dead-lettered {} (no retry): {}", id, e.getMessage());
             } catch (Exception e) {
-                broker.fail(id, e.getMessage());
+                TaskBroker.FailOutcome outcome = broker.fail(id, e.getMessage());
                 metrics.failed.increment();
-                log.warn("Failed {} (retry or dead-letter): {}", id, e.getMessage());
+                if (outcome == TaskBroker.FailOutcome.DEAD_LETTERED) {
+                    metrics.deadLettered.increment();
+                }
+                log.warn("Failed {} ({}): {}", id, outcome, e.getMessage());
             } finally {
+                metrics.taskDuration.record(System.nanoTime() - t0, TimeUnit.NANOSECONDS);
                 beat.cancel(false);
             }
         }

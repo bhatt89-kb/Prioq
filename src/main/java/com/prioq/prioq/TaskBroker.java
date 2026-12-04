@@ -40,16 +40,19 @@ public class TaskBroker {
             return 1
             """, Long.class);
 
-    // Atomically move the best task from READY to PROCESSING with a deadline
-    // and mark it RUNNING, all in one step
-    // KEYS: ready, processing   ARGV: deadline_ms, now_ms
+    // Atomically move the best task from READY to PROCESSING with a deadline,
+    // mark it RUNNING and record when it became ready (for queue-wait metrics).
+    // The READY score is priority * span + ready time, so score % span is the ready time.
+    // KEYS: ready, processing   ARGV: deadline_ms, now_ms, span
     private static final DefaultRedisScript<String> CLAIM = new DefaultRedisScript<>("""
             local ids = redis.call('ZRANGE', KEYS[1], 0, 0)
             if #ids == 0 then return nil end
             local id = ids[1]
+            local score = redis.call('ZSCORE', KEYS[1], id)
+            local ready_at = string.format('%.0f', math.fmod(tonumber(score), tonumber(ARGV[3])))
             redis.call('ZREM', KEYS[1], id)
             redis.call('ZADD', KEYS[2], ARGV[1], id)
-            redis.call('HSET', 'task:' .. id, 'status', 'RUNNING', 'started_at', ARGV[2])
+            redis.call('HSET', 'task:' .. id, 'status', 'RUNNING', 'started_at', ARGV[2], 'ready_at', ready_at)
             return id
             """, String.class);
 
@@ -250,12 +253,12 @@ public class TaskBroker {
 
     // ---------- worker side ----------
 
-    /** Returns a task id, or null if nothing is waiting. Claim and RUNNING status are one atomic step. */
+    /** Returns a task id, or null if nothing is waiting. Claim, RUNNING status and ready_at are one atomic step. */
     public String claim() {
         long now = System.currentTimeMillis();
         long deadline = now + visibilityTimeoutSec * 1000;
         return redis.execute(CLAIM, List.of(READY, PROCESSING),
-                String.valueOf(deadline), String.valueOf(now));
+                String.valueOf(deadline), String.valueOf(now), String.valueOf(PRIORITY_SPAN));
     }
 
     /** Heartbeat: extends the visibility deadline. Returns false if the task is no longer claimed. */

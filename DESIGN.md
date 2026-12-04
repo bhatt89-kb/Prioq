@@ -96,3 +96,4 @@ Rate limiting (token bucket in a Lua script), queue wait-time metrics, a tiny-ta
 ### Durability
 
 Redis runs with AOF enabled (`appendonly yes`, default `appendfsync everysec`) and its data directory on a Docker volume, so queued tasks survive a Redis restart. A hard crash can still lose up to about one second of writes, and a single Redis node is a single point of failure.
+**Durability.** Redis runs with AOF (ppendonly yes, fsync every second) on a named volume, so queued tasks survive a Redis restart. A hard crash can lose up to about one second of writes, and there is no replication, so a lost disk or host still loses the queue.
