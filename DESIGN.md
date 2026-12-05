@@ -84,6 +84,17 @@ Prioq is a small Redis-backed task queue built to study reliable delivery, not t
 | Concurrency inside one worker | No (one task per container) | Yes | Yes (threads) |
 | Built-in UI and real-time events | No (REST API + Grafana) | Events | Web UI |
 
+### Crash-recovery test
+
+In one run on one machine, 100 two-second tasks were submitted to 5 workers and 3 worker
+containers were killed with `docker kill` (SIGKILL) at about 11, 22 and 31 s. All 100
+tasks completed, none were dead-lettered, and 3 recorded a retry, which fits one in-flight
+task per killed worker. The queue drained in 76.4 s (about 40 s with no kills) because
+tasks held by a killed worker wait for the 15 s visibility timeout before the reaper
+recovers them. Delivery is at-least-once, so a recovered task can run twice and handlers
+should be idempotent. Re-runs are inferred from the `retries` field, not counted per
+attempt. Reproduce with `scripts/crash-recovery.ps1`.
+
 ### Known limitations
 
 - Priority is ordered before arrival time, so a steady stream of high-priority tasks can starve low-priority ones. There is no aging.
@@ -114,6 +125,17 @@ Prioq is a small Redis-backed task queue built to study reliable delivery. It is
 | Recurring jobs | No | Yes | Enterprise |
 | Per-worker concurrency | No (one task per container) | Yes | Yes (threads) |
 | Real-time events / UI | No (REST + Grafana) | Events | Web UI |
+
+### Crash-recovery test
+
+In one run on one machine, 100 two-second tasks were submitted to 5 workers and 3 worker
+containers were killed with `docker kill` (SIGKILL) at about 11, 22 and 31 s. All 100
+tasks completed, none were dead-lettered, and 3 recorded a retry, which fits one in-flight
+task per killed worker. The queue drained in 76.4 s (about 40 s with no kills) because
+tasks held by a killed worker wait for the 15 s visibility timeout before the reaper
+recovers them. Delivery is at-least-once, so a recovered task can run twice and handlers
+should be idempotent. Re-runs are inferred from the `retries` field, not counted per
+attempt. Reproduce with `scripts/crash-recovery.ps1`.
 
 ### Known limitations
 
