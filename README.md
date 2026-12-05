@@ -60,7 +60,7 @@ stateDiagram-v2
     DEAD --> [*]
 ```
 
-With priority aging on, the claim script treats a waiting task as one priority level higher for every aging interval (60 s by default), never above HIGH, so low-priority tasks cannot starve. Claim, ack, fail and dead-letter each run as one Lua script, and a late ack from a worker whose claim the reaper already took is ignored.
+With priority aging on, the claim script treats a waiting task as one priority level higher for every aging interval (60 s by default), never above HIGH, so low-priority tasks cannot starve. Claim, ack, fail and dead-letter each run as one Lua script, and a late ack from a worker whose claim the reaper already took is ignored while the task is back in READY. Claims have no owner token yet, so a stale worker can still finish a task that another worker has re-claimed (see Known limitations).
 
 ## Run it
 

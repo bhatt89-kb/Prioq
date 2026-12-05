@@ -153,6 +153,16 @@ attempt. Reproduce with `scripts/crash-recovery.ps1`.
   rate limiting, and the key travels in plain HTTP unless a TLS proxy sits in
   front. Reads, `/stats` and the actuator endpoints are open so Prometheus and
   Grafana work without credentials, so they should not be exposed publicly.
+- **No claim ownership.** `ack()`, `fail()` and the heartbeat only check that the task is in
+  PROCESSING, not that the calling worker still holds the claim. If a slow worker's claim is
+  recovered and another worker re-claims the task, the stale worker can still complete or fail
+  it. A fencing token stored at claim time would close this.
+- **Idempotency keys are not atomic with task creation.** `submit()` stores the key and creates
+  the task in two steps, so a crash between them leaves a key that points at a missing task
+  until it expires after 24 hours.
+- **Redis Cluster.** The Lua scripts build `task:<id>` keys inside the script instead of
+  receiving them in `KEYS`, so they work on a single node only. Dead-lettered tasks are kept
+  with no expiry and no cap.
 - **Durability.** AOF protects against a Redis restart, not against loss of the host or disk. There is no replication.
 - **Evidence.** The 4.83x speedup (1 vs 5 workers, 50 tasks of 2 s, one laptop) comes from `scripts/benchmark.ps1` and compares Prioq with itself. There is no head-to-head benchmark against other queues yet, and the latency percentiles have not been measured under a tiny-task load.
 - **Cancellation.** Only tasks that have not started can be cancelled.
