@@ -120,9 +120,9 @@ Prioq is a small Redis-backed task queue built to study reliable delivery. It is
 - **At-least-once delivery.** `ack()` writes the result first and then removes the task from PROCESSING, on purpose. A crash between the two means the reaper re-runs the task, so handlers should be idempotent.
 - **Priority starvation.** Priority is ordered before arrival time and there is no aging, so low-priority tasks can wait indefinitely under sustained high-priority load.
 - **Durability.** AOF protects against a Redis restart, not against loss of the host or disk. There is no replication.
-- **Evidence.** The 4.7x speedup compares Prioq with itself, using 2 s tasks on one machine. There is no head-to-head benchmark and no latency percentiles yet.
+- **Evidence.** The 4.7x speedup compares Prioq with itself, using 2 s tasks on one machine. There is no head-to-head benchmark yet. Queue wait and task duration percentiles are exported and charted, but have not been measured under a tiny-task load.
 - **Cancellation.** Only tasks that have not started can be cancelled.
 
 ### Future work
 
-Rate limiting (a token bucket in one Lua script), queue-wait and execution latency metrics, a tiny-task benchmark, cron-style recurring tasks, task dependencies, blocking claims instead of polling, and Redis Sentinel for failover.
+Rate limiting (a token bucket in one Lua script), a tiny-task benchmark, cron-style recurring tasks, task dependencies, blocking claims instead of polling, and Redis Sentinel for failover.
