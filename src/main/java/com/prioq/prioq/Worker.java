@@ -7,6 +7,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -69,7 +70,9 @@ public class Worker {
     private void loop() {
         log.info("Worker started");
         while (running) {
-            String id = broker.claim();
+            // Identifies this claim: only the holder of the token can ack, fail or extend the task
+            final String token = UUID.randomUUID().toString();
+            String id = broker.claim(token);
             if (id == null) {
                 try {
                     Thread.sleep(500);
@@ -93,7 +96,9 @@ public class Worker {
 
             ScheduledFuture<?> beat = heartbeats.scheduleAtFixedRate(() -> {
                 try {
-                    broker.extend(id);
+                    if (!broker.extend(id, token)) {
+                        log.warn("Lost the claim on {}: the heartbeat was rejected", id);
+                    }
                 } catch (Exception e) {
                     log.warn("Heartbeat failed for {}: {}", id, e.getMessage());
                 }
@@ -102,21 +107,21 @@ public class Worker {
             long t0 = System.nanoTime();
             try {
                 String result = registry.run(data.get("task"), TaskBroker.payloadOf(data));
-                if (broker.ack(id, result)) {
+                if (broker.ack(id, token, result)) {
                     metrics.completed.increment();
                     log.info("Completed {} -> {}", id, result);
                 } else {
-                    log.warn("Ignored late result for {}: the task was no longer claimed", id);
+                    log.warn("Ignored late result for {}: the task was no longer claimed by this worker", id);
                 }
             } catch (PermanentFailureException e) {
-                if (broker.deadLetter(id, e.getMessage())) {
+                if (broker.deadLetter(id, token, e.getMessage())) {
                     metrics.deadLettered.increment();
                     log.warn("Dead-lettered {} (no retry): {}", id, e.getMessage());
                 } else {
-                    log.warn("Ignored late dead-letter for {}: the task was no longer claimed", id);
+                    log.warn("Ignored late dead-letter for {}: the task was no longer claimed by this worker", id);
                 }
             } catch (Exception e) {
-                TaskBroker.FailOutcome outcome = broker.fail(id, e.getMessage());
+                TaskBroker.FailOutcome outcome = broker.fail(id, token, e.getMessage());
                 if (outcome != TaskBroker.FailOutcome.IGNORED) {
                     metrics.failed.increment();
                 }

@@ -73,7 +73,7 @@ public class TaskController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("id", id);
         task.forEach((k, v) -> {
-            if (!k.startsWith("p:")) {
+            if (!k.startsWith("p:") && !k.equals("claim_token")) {
                 out.put(k, v);
             }
         });

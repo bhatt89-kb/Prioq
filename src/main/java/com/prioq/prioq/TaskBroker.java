@@ -27,6 +27,9 @@ public class TaskBroker {
     // Payload entries are stored in the task hash with this prefix
     private static final String PAYLOAD_PREFIX = "p:";
 
+    // Hash field that holds the token of the current claim (see claim())
+    public static final String CLAIM_TOKEN_FIELD = "claim_token";
+
     // score = priority * SPAN + enqueue time in ms  ->  FIFO inside each priority
     private static final long PRIORITY_SPAN = 10_000_000_000_000L;
 
@@ -41,13 +44,14 @@ public class TaskBroker {
             """, Long.class);
 
     // Atomically claim the best task from READY: move it to PROCESSING with a deadline,
-    // mark it RUNNING and record when it became ready (for queue-wait metrics).
+    // mark it RUNNING, record when it became ready (for queue-wait metrics) and store the
+    // claim token, so that only the worker that holds this claim can finish the task.
     // READY score = priority * span + ready time, so each priority is a contiguous band and
     // the first entry of a band is the task that has waited longest at that priority.
     // Priority aging: a task moves up one level per aging_ms of waiting (never above HIGH).
     // The best task has the lowest effective level; ties go to the longer-waiting task, so a
     // low task cannot be starved forever. aging_ms = 0 turns aging off (strict priority).
-    // KEYS: ready, processing   ARGV: deadline_ms, now_ms, span, aging_ms
+    // KEYS: ready, processing   ARGV: deadline_ms, now_ms, span, aging_ms, claim_token
     private static final DefaultRedisScript<String> CLAIM = new DefaultRedisScript<>("""
             local span = tonumber(ARGV[3])
             local now = tonumber(ARGV[2])
@@ -72,15 +76,17 @@ public class TaskBroker {
             redis.call('ZREM', KEYS[1], best_id)
             redis.call('ZADD', KEYS[2], ARGV[1], best_id)
             redis.call('HSET', 'task:' .. best_id, 'status', 'RUNNING', 'started_at', ARGV[2],
-                       'ready_at', string.format('%.0f', best_ready))
+                       'ready_at', string.format('%.0f', best_ready), 'claim_token', ARGV[5])
             return best_id
             """, String.class);
 
-    // ack(): finish a task, but only if it is still claimed (in PROCESSING).
-    // Otherwise the reaper already took it and this late result is ignored.
-    // KEYS: processing, task hash   ARGV: id, result, now_ms, ttl_seconds
+    // ack(): finish a task, but only if the caller still holds the claim: the claim token must
+    // match and the task must still be in PROCESSING. Otherwise the reaper took it (and maybe
+    // another worker re-claimed it) and this late result is ignored.
+    // KEYS: processing, task hash   ARGV: id, result, now_ms, ttl_seconds, claim_token
     // returns 1 = completed, 0 = ignored
     private static final DefaultRedisScript<Long> ACK = new DefaultRedisScript<>("""
+            if redis.call('HGET', KEYS[2], 'claim_token') ~= ARGV[5] then return 0 end
             if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return 0 end
             redis.call('HSET', KEYS[2], 'status', 'COMPLETED', 'result', ARGV[2], 'finished_at', ARGV[3])
             redis.call('EXPIRE', KEYS[2], ARGV[4])
@@ -88,14 +94,15 @@ public class TaskBroker {
             """, Long.class);
 
     // fail(): retry with backoff or dead-letter, decided and applied in one step.
-    // Only acts if the task is still claimed (in PROCESSING); otherwise the reaper
-    // already took it and this late failure is ignored.
+    // Only acts if the caller still holds the claim (token matches and the task is in
+    // PROCESSING); otherwise this late failure is ignored.
     // KEYS: processing, scheduled, dead
-    // ARGV: id, now_ms, max_retries, base_delay_ms, jitter_ms, error
+    // ARGV: id, now_ms, max_retries, base_delay_ms, jitter_ms, error, claim_token
     // returns 1 = retry scheduled, 2 = dead-lettered, 0 = ignored
     private static final DefaultRedisScript<Long> FAIL = new DefaultRedisScript<>("""
-            if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return 0 end
             local key = 'task:' .. ARGV[1]
+            if redis.call('HGET', key, 'claim_token') ~= ARGV[7] then return 0 end
+            if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return 0 end
             local retries = redis.call('HINCRBY', key, 'retries', 1)
             if retries < tonumber(ARGV[3]) then
               local delay = tonumber(ARGV[4]) * 2 ^ (retries - 1) + tonumber(ARGV[5])
@@ -109,10 +116,11 @@ public class TaskBroker {
             return 2
             """, Long.class);
 
-    // deadLetter(): permanent failure, straight to DEAD, only if the task is still claimed.
-    // KEYS: processing, dead, task hash   ARGV: id, now_ms, error
+    // deadLetter(): permanent failure, straight to DEAD, only if the caller still holds the claim.
+    // KEYS: processing, dead, task hash   ARGV: id, now_ms, error, claim_token
     // returns 1 = dead-lettered, 0 = ignored
     private static final DefaultRedisScript<Long> DEAD_LETTER = new DefaultRedisScript<>("""
+            if redis.call('HGET', KEYS[3], 'claim_token') ~= ARGV[4] then return 0 end
             if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return 0 end
             redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
             redis.call('HSET', KEYS[3], 'status', 'FAILED', 'error', ARGV[3], 'finished_at', ARGV[2])
@@ -185,9 +193,11 @@ public class TaskBroker {
             return 1
             """, Long.class);
 
-    // Heartbeat: push the deadline forward, but only if the task is still claimed (in PROCESSING)
-    // KEYS: processing   ARGV: id, new_deadline_ms     returns 1 if extended
+    // Heartbeat: push the deadline forward, but only if the caller still holds the claim
+    // (token matches and the task is in PROCESSING)
+    // KEYS: processing, task hash   ARGV: id, new_deadline_ms, claim_token     returns 1 if extended
     private static final DefaultRedisScript<Long> EXTEND = new DefaultRedisScript<>("""
+            if redis.call('HGET', KEYS[2], 'claim_token') ~= ARGV[3] then return 0 end
             if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
               redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
               return 1
@@ -293,23 +303,44 @@ public class TaskBroker {
     // ---------- worker side ----------
 
     /**
-     * Returns a task id, or null if nothing is waiting. Claim, RUNNING status and ready_at are one
-     * atomic step. Higher priority goes first, but a task that waits long enough moves up
-     * (see prioq.aging.interval-seconds).
+     * Returns a task id, or null if nothing is waiting. Claim, RUNNING status, ready_at and the
+     * claim token are one atomic step. Higher priority goes first, but a task that waits long
+     * enough moves up (see prioq.aging.interval-seconds).
+     *
+     * The token identifies this claim. ack(), fail(), deadLetter() and extend() must pass the
+     * same token, so a slow worker whose claim was recovered (and given to another worker)
+     * cannot finish or fail the task any more.
      */
-    public String claim() {
+    public String claim(String token) {
         long now = System.currentTimeMillis();
         long deadline = now + visibilityTimeoutSec * 1000;
         return redis.execute(CLAIM, List.of(READY, PROCESSING),
                 String.valueOf(deadline), String.valueOf(now), String.valueOf(PRIORITY_SPAN),
-                String.valueOf(agingIntervalSec * 1000));
+                String.valueOf(agingIntervalSec * 1000), token);
     }
 
-    /** Heartbeat: extends the visibility deadline. Returns false if the task is no longer claimed. */
-    public boolean extend(String id) {
+    /** Claim with a fresh random token. Tests and tools use this with the overloads below. */
+    public String claim() {
+        return claim(UUID.randomUUID().toString());
+    }
+
+    /** The token of the task's latest claim, or "" if it was never claimed. */
+    private String currentToken(String id) {
+        Object t = redis.opsForHash().get(taskKey(id), CLAIM_TOKEN_FIELD);
+        return t == null ? "" : t.toString();
+    }
+
+    /** Heartbeat: extends the visibility deadline. Returns false if the caller no longer holds the claim. */
+    public boolean extend(String id, String token) {
         long deadline = System.currentTimeMillis() + visibilityTimeoutSec * 1000;
-        Long r = redis.execute(EXTEND, List.of(PROCESSING), id, String.valueOf(deadline));
+        Long r = redis.execute(EXTEND, List.of(PROCESSING, taskKey(id)),
+                id, String.valueOf(deadline), token);
         return r != null && r == 1;
+    }
+
+    /** Heartbeat on behalf of whoever holds the claim now (no ownership check). */
+    public boolean extend(String id) {
+        return extend(id, currentToken(id));
     }
 
     /** Empty map means the task does not exist. */
@@ -321,25 +352,32 @@ public class TaskBroker {
     }
 
     /**
-     * Completes a task in one atomic step. Returns false if the task was no longer claimed
-     * (the reaper took it), in which case the late result is ignored.
+     * Completes a task in one atomic step. Returns false if the caller no longer holds the claim
+     * (the reaper took the task, and possibly another worker re-claimed it), in which case the
+     * late result is ignored.
      */
-    public boolean ack(String id, String result) {
+    public boolean ack(String id, String token, String result) {
         Long r = redis.execute(ACK, List.of(PROCESSING, taskKey(id)),
                 id,
                 result == null ? "" : result,
                 String.valueOf(System.currentTimeMillis()),
-                String.valueOf(resultTtlSec));
+                String.valueOf(resultTtlSec),
+                token);
         return r != null && r == 1;
+    }
+
+    /** Ack on behalf of whoever holds the claim now (no ownership check). */
+    public boolean ack(String id, String result) {
+        return ack(id, currentToken(id), result);
     }
 
     public enum FailOutcome { RETRY_SCHEDULED, DEAD_LETTERED, IGNORED }
 
     /**
      * A normal failure: retry with exponential backoff, or dead-letter after max retries.
-     * One atomic step. IGNORED means the task was no longer claimed (the reaper took it).
+     * One atomic step. IGNORED means the caller no longer holds the claim.
      */
-    public FailOutcome fail(String id, String error) {
+    public FailOutcome fail(String id, String token, String error) {
         String err = error == null ? "unknown error" : error;
         long jitter = ThreadLocalRandom.current().nextLong(retryBaseDelayMs / 2 + 1);
         Long r = redis.execute(FAIL, List.of(PROCESSING, SCHEDULED, DEAD),
@@ -348,23 +386,35 @@ public class TaskBroker {
                 String.valueOf(maxRetries),
                 String.valueOf(retryBaseDelayMs),
                 String.valueOf(jitter),
-                err);
+                err,
+                token);
         if (r == null || r == 0) {
             return FailOutcome.IGNORED;
         }
         return r == 1 ? FailOutcome.RETRY_SCHEDULED : FailOutcome.DEAD_LETTERED;
     }
 
+    /** Fail on behalf of whoever holds the claim now (no ownership check). */
+    public FailOutcome fail(String id, String error) {
+        return fail(id, currentToken(id), error);
+    }
+
     /**
      * Failure that retrying cannot fix: straight to the dead-letter queue, in one atomic step.
-     * Returns false if the task was no longer claimed.
+     * Returns false if the caller no longer holds the claim.
      */
-    public boolean deadLetter(String id, String error) {
+    public boolean deadLetter(String id, String token, String error) {
         Long r = redis.execute(DEAD_LETTER, List.of(PROCESSING, DEAD, taskKey(id)),
                 id,
                 String.valueOf(System.currentTimeMillis()),
-                error == null ? "unknown error" : error);
+                error == null ? "unknown error" : error,
+                token);
         return r != null && r == 1;
+    }
+
+    /** Dead-letter on behalf of whoever holds the claim now (no ownership check). */
+    public boolean deadLetter(String id, String error) {
+        return deadLetter(id, currentToken(id), error);
     }
 
     // ---------- management ----------
