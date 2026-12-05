@@ -1,0 +1,42 @@
+groups:
+  - name: prioq
+    rules:
+      - alert: PrioqApiDown
+        expr: up{job="api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The Prioq API is not reachable by Prometheus"
+
+      - alert: PrioqNoWorkers
+        expr: (count(up{job="worker"} == 1) or vector(0)) < 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No worker is running, so nothing will be processed"
+
+      - alert: PrioqBacklogGrowing
+        # the gauge is exported by every container, so take the max, not the sum
+        expr: max(prioq_queue_size{queue="ready"}) > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 100 tasks have been ready for over 2 minutes"
+
+      - alert: PrioqDeadLetters
+        expr: sum(increase(prioq_tasks_dead_lettered_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A task exhausted its retries and was dead-lettered in the last 5 minutes"
+
+      - alert: PrioqQueueWaitHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(prioq_queue_wait_seconds_bucket[5m]))) > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 queue wait has been above 30 s for 5 minutes"
