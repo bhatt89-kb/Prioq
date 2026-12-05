@@ -47,7 +47,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             return true;
         }
         String path = request.getRequestURI();
-        return !(path.equals("/tasks") || path.startsWith("/tasks/"));
+        return !(path.equals("/tasks") || path.startsWith("/tasks/") || path.startsWith("/dead/"));
     }
 
     @Override
