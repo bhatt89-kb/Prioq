@@ -56,6 +56,17 @@ public class TaskBroker {
             return id
             """, String.class);
 
+    // ack(): finish a task, but only if it is still claimed (in PROCESSING).
+    // Otherwise the reaper already took it and this late result is ignored.
+    // KEYS: processing, task hash   ARGV: id, result, now_ms, ttl_seconds
+    // returns 1 = completed, 0 = ignored
+    private static final DefaultRedisScript<Long> ACK = new DefaultRedisScript<>("""
+            if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return 0 end
+            redis.call('HSET', KEYS[2], 'status', 'COMPLETED', 'result', ARGV[2], 'finished_at', ARGV[3])
+            redis.call('EXPIRE', KEYS[2], ARGV[4])
+            return 1
+            """, Long.class);
+
     // fail(): retry with backoff or dead-letter, decided and applied in one step.
     // Only acts if the task is still claimed (in PROCESSING); otherwise the reaper
     // already took it and this late failure is ignored.
@@ -78,12 +89,13 @@ public class TaskBroker {
             return 2
             """, Long.class);
 
-    // Atomically move a task between queues and update its fields
-    // KEYS: from, to, task hash   ARGV: score, id, field, value, ...
-    private static final DefaultRedisScript<Long> MOVE = new DefaultRedisScript<>("""
-            redis.call('ZREM', KEYS[1], ARGV[2])
-            redis.call('ZADD', KEYS[2], ARGV[1], ARGV[2])
-            redis.call('HSET', KEYS[3], unpack(ARGV, 3))
+    // deadLetter(): permanent failure, straight to DEAD, only if the task is still claimed.
+    // KEYS: processing, dead, task hash   ARGV: id, now_ms, error
+    // returns 1 = dead-lettered, 0 = ignored
+    private static final DefaultRedisScript<Long> DEAD_LETTER = new DefaultRedisScript<>("""
+            if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return 0 end
+            redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+            redis.call('HSET', KEYS[3], 'status', 'FAILED', 'error', ARGV[3], 'finished_at', ARGV[2])
             return 1
             """, Long.class);
 
@@ -276,15 +288,17 @@ public class TaskBroker {
         return out;
     }
 
-    public void ack(String id, String result) {
-        // Update the task first, then leave PROCESSING. If we crash in between, the task
-        // is still in PROCESSING and the reaper can recover it (at-least-once delivery).
-        redis.opsForHash().putAll(taskKey(id), Map.of(
-                "status", "COMPLETED",
-                "result", result,
-                "finished_at", String.valueOf(System.currentTimeMillis())));
-        redis.opsForZSet().remove(PROCESSING, id);
-        redis.expire(taskKey(id), Duration.ofSeconds(resultTtlSec));
+    /**
+     * Completes a task in one atomic step. Returns false if the task was no longer claimed
+     * (the reaper took it), in which case the late result is ignored.
+     */
+    public boolean ack(String id, String result) {
+        Long r = redis.execute(ACK, List.of(PROCESSING, taskKey(id)),
+                id,
+                result == null ? "" : result,
+                String.valueOf(System.currentTimeMillis()),
+                String.valueOf(resultTtlSec));
+        return r != null && r == 1;
     }
 
     public enum FailOutcome { RETRY_SCHEDULED, DEAD_LETTERED, IGNORED }
@@ -309,21 +323,16 @@ public class TaskBroker {
         return r == 1 ? FailOutcome.RETRY_SCHEDULED : FailOutcome.DEAD_LETTERED;
     }
 
-    /** Failure that retrying cannot fix: straight to the dead-letter queue. */
-    public void deadLetter(String id, String error) {
-        long now = System.currentTimeMillis();
-        move(PROCESSING, DEAD, id, now,
-                "status", "FAILED",
-                "error", error == null ? "unknown error" : error,
-                "finished_at", String.valueOf(now));
-    }
-
-    private void move(String from, String to, String id, long score, String... fieldsAndValues) {
-        Object[] args = new Object[2 + fieldsAndValues.length];
-        args[0] = String.valueOf(score);
-        args[1] = id;
-        System.arraycopy(fieldsAndValues, 0, args, 2, fieldsAndValues.length);
-        redis.execute(MOVE, List.of(from, to, taskKey(id)), args);
+    /**
+     * Failure that retrying cannot fix: straight to the dead-letter queue, in one atomic step.
+     * Returns false if the task was no longer claimed.
+     */
+    public boolean deadLetter(String id, String error) {
+        Long r = redis.execute(DEAD_LETTER, List.of(PROCESSING, DEAD, taskKey(id)),
+                id,
+                String.valueOf(System.currentTimeMillis()),
+                error == null ? "unknown error" : error);
+        return r != null && r == 1;
     }
 
     // ---------- management ----------

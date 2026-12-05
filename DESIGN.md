@@ -65,7 +65,7 @@ A failed task retries with exponential backoff plus jitter (`base * 2^(n-1)`, pl
 
 ## 8. Known limitations
 
-- **At-least-once delivery.** `ack()` writes the result first and then removes the task from `processing`. A crash between the two leaves the task claimed, so the reaper runs it again. A task is never lost, but it can run twice, so handlers should be idempotent.
+- **At-least-once delivery.** `ack()`, `fail()` and `deadLetter()` each run as one Lua step that only acts if the task is still in PROCESSING, so a late result from a worker whose task the reaper already requeued is ignored. A crash before `ack()` still means the reaper re-runs the task, so handlers should be idempotent. Claims carry no token, so if another worker has already re-claimed the task, a late ack from the first worker cannot be told apart from the second one.
 - **One Redis.** A single Redis instance is a single point of failure. Sentinel or Cluster would be the next step.
 - **Polling.** Workers poll every 500 ms when idle. Blocking operations or pub/sub would cut idle load and latency.
 - **Benchmark scope.** Measured on one laptop with 2 s tasks. It shows the claim path scales, not real production throughput.
@@ -117,7 +117,7 @@ Prioq is a small Redis-backed task queue built to study reliable delivery. It is
 
 ### Known limitations
 
-- **At-least-once delivery.** `ack()` writes the result first and then removes the task from PROCESSING, on purpose. A crash between the two means the reaper re-runs the task, so handlers should be idempotent.
+- **At-least-once delivery.** `ack()`, `fail()` and `deadLetter()` each run as one Lua step that only acts if the task is still in PROCESSING, so a late result from a worker whose task the reaper already requeued is ignored. A crash before `ack()` still means the reaper re-runs the task, so handlers should be idempotent. Claims carry no token, so if another worker has already re-claimed the task, a late ack from the first worker cannot be told apart from the second one.
 - **Priority starvation.** Priority is ordered before arrival time and there is no aging, so low-priority tasks can wait indefinitely under sustained high-priority load.
 - **Durability.** AOF protects against a Redis restart, not against loss of the host or disk. There is no replication.
 - **Evidence.** The 4.7x speedup compares Prioq with itself, using 2 s tasks on one machine. There is no head-to-head benchmark yet. Queue wait and task duration percentiles are exported and charted, but have not been measured under a tiny-task load.

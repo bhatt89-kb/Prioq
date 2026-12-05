@@ -102,16 +102,24 @@ public class Worker {
             long t0 = System.nanoTime();
             try {
                 String result = registry.run(data.get("task"), TaskBroker.payloadOf(data));
-                broker.ack(id, result);
-                metrics.completed.increment();
-                log.info("Completed {} -> {}", id, result);
+                if (broker.ack(id, result)) {
+                    metrics.completed.increment();
+                    log.info("Completed {} -> {}", id, result);
+                } else {
+                    log.warn("Ignored late result for {}: the task was no longer claimed", id);
+                }
             } catch (PermanentFailureException e) {
-                broker.deadLetter(id, e.getMessage());
-                metrics.deadLettered.increment();
-                log.warn("Dead-lettered {} (no retry): {}", id, e.getMessage());
+                if (broker.deadLetter(id, e.getMessage())) {
+                    metrics.deadLettered.increment();
+                    log.warn("Dead-lettered {} (no retry): {}", id, e.getMessage());
+                } else {
+                    log.warn("Ignored late dead-letter for {}: the task was no longer claimed", id);
+                }
             } catch (Exception e) {
                 TaskBroker.FailOutcome outcome = broker.fail(id, e.getMessage());
-                metrics.failed.increment();
+                if (outcome != TaskBroker.FailOutcome.IGNORED) {
+                    metrics.failed.increment();
+                }
                 if (outcome == TaskBroker.FailOutcome.DEAD_LETTERED) {
                     metrics.deadLettered.increment();
                 }
