@@ -22,6 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $base = "http://localhost:8080"
+$headers = @{ "X-API-Key" = $(if ($env:PRIOQ_API_KEY) { $env:PRIOQ_API_KEY } else { "dev-key-change-me" }) }
 
 function Wait-Api {
     for ($i = 0; $i -lt 60; $i++) {
@@ -57,7 +58,7 @@ function Measure-Case($aging) {
     Wait-Workers 1
     docker compose exec -T redis redis-cli flushall | Out-Null
 
-    $low = (Invoke-RestMethod -Method Post "$base/tasks" -ContentType "application/json" `
+    $low = (Invoke-RestMethod -Method Post "$base/tasks" -ContentType "application/json" -Headers $headers `
         -Body '{"name":"send_email","priority":"low"}').id
     $highBody = '{"name":"send_email","priority":"high"}'
 
@@ -66,7 +67,7 @@ function Measure-Case($aging) {
     $highWaiting = 0
     for ($t = 0; $t -lt $MaxSeconds; $t++) {
         if ($t -lt $FeedSeconds) {
-            Invoke-RestMethod -Method Post "$base/tasks" -ContentType "application/json" -Body $highBody | Out-Null
+            Invoke-RestMethod -Method Post "$base/tasks" -ContentType "application/json" -Headers $headers -Body $highBody | Out-Null
         }
         $task = Invoke-RestMethod "$base/tasks/$low"
         if ($task.started_at) {

@@ -17,6 +17,7 @@ services:
     environment:
       SPRING_DATA_REDIS_HOST: redis
       PRIOQ_WORKER_ENABLED: "false"
+      PRIOQ_API_KEY: "${PRIOQ_API_KEY:-dev-key-change-me}"
     depends_on:
       redis:
         condition: service_healthy

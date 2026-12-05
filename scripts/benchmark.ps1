@@ -22,6 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $base = "http://localhost:8080"
+$headers = @{ "X-API-Key" = $(if ($env:PRIOQ_API_KEY) { $env:PRIOQ_API_KEY } else { "dev-key-change-me" }) }
 
 function Wait-Api {
     for ($i = 0; $i -lt 60; $i++) {
@@ -58,7 +59,7 @@ foreach ($n in $Workers) {
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
     1..$Tasks | ForEach-Object {
-        Invoke-RestMethod -Method Post "$base/tasks" -ContentType "application/json" `
+        Invoke-RestMethod -Method Post "$base/tasks" -ContentType "application/json" -Headers $headers `
             -Body "{`"name`":`"$Task`"}" | Out-Null
     }
     while ($true) {

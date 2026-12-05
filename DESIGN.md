@@ -126,6 +126,11 @@ Prioq is a small Redis-backed task queue built to study reliable delivery. It is
   can run before a newly arrived high one. Aging is measured from when a task
   became ready, so a retry restarts its wait. This is one run on one machine, so
   treat the numbers as indicative, not as a benchmark.
+- **Authentication.** POST and DELETE on `/tasks` require one shared `X-API-Key`
+  (compared in constant time). There are no per-client keys, no rotation and no
+  rate limiting, and the key travels in plain HTTP unless a TLS proxy sits in
+  front. Reads, `/stats` and the actuator endpoints are open so Prometheus and
+  Grafana work without credentials, so they should not be exposed publicly.
 - **Durability.** AOF protects against a Redis restart, not against loss of the host or disk. There is no replication.
 - **Evidence.** The 4.83x speedup (1 vs 5 workers, 50 tasks of 2 s, one laptop) comes from `scripts/benchmark.ps1` and compares Prioq with itself. There is no head-to-head benchmark against other queues yet, and the latency percentiles have not been measured under a tiny-task load.
 - **Cancellation.** Only tasks that have not started can be cancelled.
