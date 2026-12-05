@@ -118,6 +118,16 @@ Integration tests run against a real Redis through Testcontainers (Docker must b
 
 ![Prioq dashboard](docs/dashboard.png)
 
+## Results
+
+Scaling benchmark (`scripts/benchmark.ps1`): 50 tasks of 2 s each, one laptop running Docker Desktop, measured from the first submit until all queues are empty.
+
+| Workers | Time | Tasks/s | Speedup |
+|---|---|---|---|
+| 1 | 100.4 s | 0.50 | 1.00x |
+| 5 | 20.8 s | 2.40 | 4.83x |
+
+Perfect scaling would be 5x. The run includes submitting the tasks over HTTP. The benchmark compares Prioq with itself and uses long tasks, so it shows how well workers scale, not the queue's maximum throughput.
 ## Tech stack
 
 Java 25, Spring Boot 4, Spring Data Redis (Lettuce), Redis 7, Maven, Docker Compose, JUnit 5, Testcontainers, GitHub Actions.

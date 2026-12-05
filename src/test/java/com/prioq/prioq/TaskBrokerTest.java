@@ -31,6 +31,18 @@ class TaskBrokerTest {
         }
     }
 
+    /** Waits for a retrying task to become ready again and claims it. Returns null on timeout. */
+    private String claimWithin(long millis) throws Exception {
+        long end = System.currentTimeMillis() + millis;
+        while (System.currentTimeMillis() < end) {
+            broker.promoteDue();
+            String claimed = broker.claim();
+            if (claimed != null) return claimed;
+            Thread.sleep(50);
+        }
+        return null;
+    }
+
     @Test
     void highPriorityRunsFirstAndFifoWithinPriority() throws Exception {
         String low = broker.enqueue("send_email", Priority.LOW);
@@ -130,5 +142,84 @@ class TaskBrokerTest {
 
         assertEquals("RUNNING", broker.getTask(id).get("status"));
         assertEquals("0", broker.getTask(id).get("retries"));
+    }
+
+    // ---------- guards against late workers ----------
+
+    @Test
+    void ackCompletesClaimedTaskOnlyOnce() {
+        String id = broker.enqueue("send_email", Priority.NORMAL);
+        assertEquals(id, broker.claim());
+
+        assertTrue(broker.ack(id, "done"));
+        Map<String, String> task = broker.getTask(id);
+        assertEquals("COMPLETED", task.get("status"));
+        assertEquals("done", task.get("result"));
+        assertTrue(redis.getExpire(TaskBroker.taskKey(id)) > 0, "result should expire");
+
+        assertFalse(broker.ack(id, "again"), "a second ack must be ignored");
+        assertEquals("done", broker.getTask(id).get("result"));
+    }
+
+    @Test
+    void lateAckIsIgnoredAfterReaperTookTheTask() throws Exception {
+        String id = broker.enqueue("slow_task", Priority.NORMAL);
+        assertEquals(id, broker.claim());
+
+        Thread.sleep(1500);                 // the worker is too slow: deadline passed
+        broker.reapExpired();               // the task goes back to READY
+
+        assertFalse(broker.ack(id, "late result"));
+        Map<String, String> task = broker.getTask(id);
+        assertEquals("PENDING", task.get("status"));
+        assertNull(task.get("result"));
+        assertEquals(id, broker.claim());   // another worker still gets it
+    }
+
+    @Test
+    void lateDeadLetterIsIgnoredAfterReaperTookTheTask() throws Exception {
+        String id = broker.enqueue("slow_task", Priority.NORMAL);
+        assertEquals(id, broker.claim());
+
+        Thread.sleep(1500);
+        broker.reapExpired();
+
+        assertFalse(broker.deadLetter(id, "too late"));
+        assertEquals("PENDING", broker.getTask(id).get("status"));
+        assertFalse(broker.deadIds(10).contains(id));
+    }
+
+    @Test
+    void failReportsRetryThenDeadLetteredThenIgnored() throws Exception {
+        String id = broker.enqueue("fail_task", Priority.NORMAL);
+        assertEquals(id, broker.claim());
+        assertEquals(TaskBroker.FailOutcome.RETRY_SCHEDULED, broker.fail(id, "boom"));   // retries = 1
+
+        assertEquals(id, claimWithin(2000));
+        assertEquals(TaskBroker.FailOutcome.RETRY_SCHEDULED, broker.fail(id, "boom"));   // retries = 2
+
+        assertEquals(id, claimWithin(2000));
+        assertEquals(TaskBroker.FailOutcome.DEAD_LETTERED, broker.fail(id, "boom"));     // retries = 3
+
+        assertEquals(TaskBroker.FailOutcome.IGNORED, broker.fail(id, "boom"));           // no longer claimed
+        assertTrue(broker.deadIds(10).contains(id));
+    }
+
+    @Test
+    void reaperDeadLettersTaskThatKeepsCrashingWorkers() throws Exception {
+        String id = broker.enqueue("slow_task", Priority.NORMAL);
+
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            assertEquals(id, broker.claim(), "attempt " + attempt);
+            Thread.sleep(1500);             // every worker "crashes" without acking
+            broker.reapExpired();
+        }
+
+        Map<String, String> task = broker.getTask(id);
+        assertEquals("FAILED", task.get("status"));
+        assertEquals("3", task.get("retries"));
+        assertEquals("worker crashed or timed out", task.get("error"));
+        assertTrue(broker.deadIds(10).contains(id));
+        assertNull(broker.claim());
     }
 }

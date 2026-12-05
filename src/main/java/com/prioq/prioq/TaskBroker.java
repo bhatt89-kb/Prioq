@@ -118,8 +118,11 @@ public class TaskBroker {
 
     // Reaper: recover tasks whose worker never finished them (deadline passed)
     // KEYS: processing, ready, dead   ARGV: now_ms, max_retries, span
-    private static final DefaultRedisScript<Long> REAP = new DefaultRedisScript<>("""
+    // returns {expired tasks handled, how many of them were dead-lettered}
+    @SuppressWarnings("rawtypes")
+    private static final DefaultRedisScript<List> REAP = new DefaultRedisScript<>("""
             local expired = redis.call('ZRANGEBYSCORE', KEYS[1], 0, ARGV[1], 'LIMIT', 0, 100)
+            local dead = 0
             for _, id in ipairs(expired) do
               local key = 'task:' .. id
               redis.call('ZREM', KEYS[1], id)
@@ -127,6 +130,7 @@ public class TaskBroker {
               if retries >= tonumber(ARGV[2]) then
                 redis.call('ZADD', KEYS[3], ARGV[1], id)
                 redis.call('HSET', key, 'status', 'FAILED', 'error', 'worker crashed or timed out')
+                dead = dead + 1
               else
                 local p = redis.call('HGET', key, 'priority')
                 local base = 2
@@ -136,8 +140,8 @@ public class TaskBroker {
                 redis.call('HSET', key, 'status', 'PENDING', 'error', 'worker crashed or timed out, requeued')
               end
             end
-            return #expired
-            """, Long.class);
+            return {#expired, dead}
+            """, List.class);
 
     // Cancel a task that has not started yet (waiting in READY or SCHEDULED)
     // KEYS: ready, scheduled, task hash   ARGV: id, now_ms     returns 1 if cancelled
@@ -375,13 +379,19 @@ public class TaskBroker {
         return n == null ? 0 : n;
     }
 
-    /** Called by the Reaper. Returns how many expired tasks were recovered. */
-    public long reapExpired() {
-        Long n = redis.execute(REAP, List.of(PROCESSING, READY, DEAD),
+    /** What one reaper pass did: tasks it handled, and how many of those went to the dead-letter queue. */
+    public record ReapResult(long recovered, long deadLettered) {}
+
+    /** Called by the Reaper. Recovers tasks whose deadline passed (requeue, or dead-letter after max retries). */
+    public ReapResult reapExpired() {
+        List<?> r = redis.execute(REAP, List.of(PROCESSING, READY, DEAD),
                 String.valueOf(System.currentTimeMillis()),
                 String.valueOf(maxRetries),
                 String.valueOf(PRIORITY_SPAN));
-        return n == null ? 0 : n;
+        if (r == null || r.size() < 2) {
+            return new ReapResult(0, 0);
+        }
+        return new ReapResult(((Number) r.get(0)).longValue(), ((Number) r.get(1)).longValue());
     }
 
     // ---------- monitoring ----------
