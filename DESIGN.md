@@ -158,9 +158,6 @@ attempt. Reproduce with `scripts/crash-recovery.ps1`.
   claim was recovered cannot overwrite the result of the worker that re-claimed the task. The
   slow worker's handler can still have run to completion, so side effects may happen twice.
   Delivery is at-least-once and handlers must be idempotent.
-- **Idempotency keys are not atomic with task creation.** `submit()` stores the key and creates
-  the task in two steps, so a crash between them leaves a key that points at a missing task
-  until it expires after 24 hours.
 - **Redis Cluster.** The Lua scripts build `task:<id>` keys inside the script instead of
   receiving them in `KEYS`, so they work on a single node only. Dead-lettered tasks are kept
   with no expiry and no cap.
