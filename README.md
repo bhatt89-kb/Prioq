@@ -6,6 +6,8 @@ A reliable, priority-based distributed task queue built with **Java 25, Spring B
 
 Prioq gives at-least-once delivery: a task is not lost when a worker crashes mid-run. It was built to study reliable delivery, and its guarantees are backed by tests and measurements (see [Results](#results)).
 
+![Prioq: the life of a task](docs/prioq-flowchart.png)
+
 ## Features
 
 - **Priorities** (high, normal, low) with FIFO ordering inside each priority
