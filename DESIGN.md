@@ -118,7 +118,14 @@ Prioq is a small Redis-backed task queue built to study reliable delivery. It is
 ### Known limitations
 
 - **At-least-once delivery.** `ack()`, `fail()` and `deadLetter()` each run as one Lua step that only acts if the task is still in PROCESSING, so a late result from a worker whose task the reaper already requeued is ignored. A crash before `ack()` still means the reaper re-runs the task, so handlers should be idempotent. Claims carry no token, so if another worker has already re-claimed the task, a late ack from the first worker cannot be told apart from the second one.
-- **Priority starvation.** Priority is ordered before arrival time and there is no aging, so low-priority tasks can wait indefinitely under sustained high-priority load.
+- **Priority aging trade-off.** Without aging, a low-priority task waited 120.9 s
+  behind a steady stream of high-priority tasks (1 per second against a 2 s
+  task, one worker, 60 s feed), and only ran once the backlog had drained. With
+  aging at 5 s per level it waited 10.5 s while high-priority tasks were still
+  arriving. The cost is that priority is no longer strict: a long-waiting low task
+  can run before a newly arrived high one. Aging is measured from when a task
+  became ready, so a retry restarts its wait. This is one run on one machine, so
+  treat the numbers as indicative, not as a benchmark.
 - **Durability.** AOF protects against a Redis restart, not against loss of the host or disk. There is no replication.
 - **Evidence.** The 4.83x speedup (1 vs 5 workers, 50 tasks of 2 s, one laptop) comes from `scripts/benchmark.ps1` and compares Prioq with itself. There is no head-to-head benchmark against other queues yet, and the latency percentiles have not been measured under a tiny-task load.
 - **Cancellation.** Only tasks that have not started can be cancelled.

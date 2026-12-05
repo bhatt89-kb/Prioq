@@ -40,20 +40,40 @@ public class TaskBroker {
             return 1
             """, Long.class);
 
-    // Atomically move the best task from READY to PROCESSING with a deadline,
+    // Atomically claim the best task from READY: move it to PROCESSING with a deadline,
     // mark it RUNNING and record when it became ready (for queue-wait metrics).
-    // The READY score is priority * span + ready time, so score % span is the ready time.
-    // KEYS: ready, processing   ARGV: deadline_ms, now_ms, span
+    // READY score = priority * span + ready time, so each priority is a contiguous band and
+    // the first entry of a band is the task that has waited longest at that priority.
+    // Priority aging: a task moves up one level per aging_ms of waiting (never above HIGH).
+    // The best task has the lowest effective level; ties go to the longer-waiting task, so a
+    // low task cannot be starved forever. aging_ms = 0 turns aging off (strict priority).
+    // KEYS: ready, processing   ARGV: deadline_ms, now_ms, span, aging_ms
     private static final DefaultRedisScript<String> CLAIM = new DefaultRedisScript<>("""
-            local ids = redis.call('ZRANGE', KEYS[1], 0, 0)
-            if #ids == 0 then return nil end
-            local id = ids[1]
-            local score = redis.call('ZSCORE', KEYS[1], id)
-            local ready_at = string.format('%.0f', math.fmod(tonumber(score), tonumber(ARGV[3])))
-            redis.call('ZREM', KEYS[1], id)
-            redis.call('ZADD', KEYS[2], ARGV[1], id)
-            redis.call('HSET', 'task:' .. id, 'status', 'RUNNING', 'started_at', ARGV[2], 'ready_at', ready_at)
-            return id
+            local span = tonumber(ARGV[3])
+            local now = tonumber(ARGV[2])
+            local aging = tonumber(ARGV[4])
+            local best_id, best_eff, best_ready
+            for base = 1, 3 do
+              local lo = string.format('%.0f', base * span)
+              local hi = '(' .. string.format('%.0f', (base + 1) * span)
+              local r = redis.call('ZRANGEBYSCORE', KEYS[1], lo, hi, 'WITHSCORES', 'LIMIT', 0, 1)
+              if #r > 0 then
+                local ready_at = tonumber(r[2]) - base * span
+                local eff = base
+                if aging > 0 then
+                  eff = math.max(1, base - math.floor(math.max(0, now - ready_at) / aging))
+                end
+                if best_id == nil or eff < best_eff or (eff == best_eff and ready_at < best_ready) then
+                  best_id, best_eff, best_ready = r[1], eff, ready_at
+                end
+              end
+            end
+            if best_id == nil then return nil end
+            redis.call('ZREM', KEYS[1], best_id)
+            redis.call('ZADD', KEYS[2], ARGV[1], best_id)
+            redis.call('HSET', 'task:' .. best_id, 'status', 'RUNNING', 'started_at', ARGV[2],
+                       'ready_at', string.format('%.0f', best_ready))
+            return best_id
             """, String.class);
 
     // ack(): finish a task, but only if it is still claimed (in PROCESSING).
@@ -180,17 +200,20 @@ public class TaskBroker {
     private final long resultTtlSec;
     private final int maxRetries;
     private final long retryBaseDelayMs;
+    private final long agingIntervalSec;
 
     public TaskBroker(StringRedisTemplate redis,
                       @Value("${prioq.visibility-timeout-seconds:15}") long visibilityTimeoutSec,
                       @Value("${prioq.result-ttl-seconds:86400}") long resultTtlSec,
                       @Value("${prioq.max-retries:3}") int maxRetries,
-                      @Value("${prioq.retry.base-delay-ms:2000}") long retryBaseDelayMs) {
+                      @Value("${prioq.retry.base-delay-ms:2000}") long retryBaseDelayMs,
+                      @Value("${prioq.aging.interval-seconds:60}") long agingIntervalSec) {
         this.redis = redis;
         this.visibilityTimeoutSec = visibilityTimeoutSec;
         this.resultTtlSec = resultTtlSec;
         this.maxRetries = maxRetries;
         this.retryBaseDelayMs = retryBaseDelayMs;
+        this.agingIntervalSec = agingIntervalSec;
     }
 
     public static String taskKey(String id) {
@@ -269,12 +292,17 @@ public class TaskBroker {
 
     // ---------- worker side ----------
 
-    /** Returns a task id, or null if nothing is waiting. Claim, RUNNING status and ready_at are one atomic step. */
+    /**
+     * Returns a task id, or null if nothing is waiting. Claim, RUNNING status and ready_at are one
+     * atomic step. Higher priority goes first, but a task that waits long enough moves up
+     * (see prioq.aging.interval-seconds).
+     */
     public String claim() {
         long now = System.currentTimeMillis();
         long deadline = now + visibilityTimeoutSec * 1000;
         return redis.execute(CLAIM, List.of(READY, PROCESSING),
-                String.valueOf(deadline), String.valueOf(now), String.valueOf(PRIORITY_SPAN));
+                String.valueOf(deadline), String.valueOf(now), String.valueOf(PRIORITY_SPAN),
+                String.valueOf(agingIntervalSec * 1000));
     }
 
     /** Heartbeat: extends the visibility deadline. Returns false if the task is no longer claimed. */

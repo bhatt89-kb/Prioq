@@ -26,6 +26,7 @@ services:
     environment:
       SPRING_DATA_REDIS_HOST: redis
       PRIOQ_WORKER_ENABLED: "true"
+      PRIOQ_AGING_INTERVAL_SECONDS: "${PRIOQ_AGING_INTERVAL_SECONDS:-60}"
     stop_grace_period: 40s
     depends_on:
       redis:

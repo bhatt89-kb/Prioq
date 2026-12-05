@@ -80,6 +80,7 @@ Invoke-RestMethod -Method Post http://localhost:8080/tasks -ContentType "applica
 | 1       | 60.8 s    | 0.49      | 1.0x    |
 | 3       | 21.2 s    | 1.42      | 2.9x    |
 | 5       | 12.9 s    | 2.32      | 4.7x    |
+- Priority aging: in a starvation test (high-priority tasks arriving faster than one worker can run them), a low-priority task waited 120.9 s without aging and 10.5 s with a 5 s aging interval (`scripts/starvation.ps1`).
 
 Scaling is close to linear, within about 8% of ideal.
 
