@@ -43,6 +43,25 @@ Prioq gives at-least-once delivery: a task is never lost if a worker crashes mid
 Score in `queue:ready` is `priority * 10^13 + enqueue_time_ms`, which gives priority order and FIFO within a priority.
 A claimed task moves to `queue:processing` with a deadline. If the worker never acknowledges it, the reaper moves it back.
 
+
+### Task lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> READY: submit
+    [*] --> SCHEDULED: submit with a delay
+    SCHEDULED --> READY: scheduler, when due
+    READY --> PROCESSING: worker claim (atomic Lua)
+    PROCESSING --> COMPLETED: worker ack
+    PROCESSING --> SCHEDULED: worker fail, retry with backoff
+    PROCESSING --> READY: reaper, claim expired
+    PROCESSING --> DEAD: worker fail or reaper, retries exhausted
+    COMPLETED --> [*]
+    DEAD --> [*]
+```
+
+With priority aging on, the claim script treats a waiting task as one priority level higher for every aging interval (60 s by default), never above HIGH, so low-priority tasks cannot starve. Claim, ack, fail and dead-letter each run as one Lua script, and a late ack from a worker whose claim the reaper already took is ignored.
+
 ## Run it
 
 Requires Docker.
